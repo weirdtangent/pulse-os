@@ -165,6 +165,7 @@ class OverlayConfig:
     outdoor_weather_units: str  # PULSE_WEATHER_UNITS: auto | imperial | metric
     outdoor_weather_base_url: str  # PULSE_WEATHER_BASE_URL, shared with the assistant
     outdoor_weather_nws: bool  # location is in the US, so NWS station observations exist
+    outdoor_weather_entity: str  # optional HA temperature sensor that wins over NWS/Open-Meteo
     speaker_alert: bool  # show a badge when the configured speaker is unreachable
     speaker_interval: int  # seconds between reachability checks
     # Reused from the Bluetooth autoconnect settings — the badge and bin/bt-autoconnect.sh
@@ -645,6 +646,7 @@ def load_config() -> EnvConfig:
         outdoor_weather_interval=max(300, parse_int(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_INTERVAL"), 900)),
         outdoor_weather_units=(os.environ.get("PULSE_WEATHER_UNITS") or "auto").strip().lower(),
         outdoor_weather_nws=bool(resolved and (resolved.country_code or "").upper() == "US"),
+        outdoor_weather_entity=(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY") or "").strip(),
         outdoor_weather_base_url=(
             os.environ.get("PULSE_WEATHER_BASE_URL") or "https://api.open-meteo.com/v1/forecast"
         ).strip(),
@@ -997,8 +999,18 @@ class KioskMqttListener:
                     # elsewhere the Open-Meteo model reading stands alone.
                     use_nws=self.overlay_config.outdoor_weather_nws,
                     contact=self.overlay_config.weather_alerts_contact,
+                    # A sensor on the property, read through HA, beats both of the above.
+                    ha_entity=self.overlay_config.outdoor_weather_entity,
+                    ha_base_url=self.config.ha_base_url,
+                    ha_token=self.config.ha_token,
+                    ha_verify_ssl=self.config.ha_verify_ssl,
                     log=self.log,
                 )
+                if self.overlay_config.outdoor_weather_entity and not self._outdoor_weather_client.uses_ha_sensor:
+                    self.log(
+                        "outdoor-weather: PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY is set but "
+                        "HOME_ASSISTANT_BASE_URL/TOKEN are not — using NWS/Open-Meteo"
+                    )
             elif self.overlay_config.outdoor_weather_enabled:
                 self.log("outdoor-weather: enabled but PULSE_LOCATION did not resolve — temperature hidden")
             self._overlay_theme = self._build_overlay_theme(self._current_font_stack)
