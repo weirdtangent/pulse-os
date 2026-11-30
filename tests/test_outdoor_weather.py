@@ -313,3 +313,82 @@ def test_half_configured_ha_sensor_is_off(ha_feed: _HaFeed, missing: str) -> Non
     reading = client.fetch()
     assert reading is not None and reading["source"] == "KXYZ"
     assert all(r.url.host != "ha.test" for r in ha_feed.requests)
+
+
+def test_public_interval_throttles_open_meteo_but_not_the_ha_sensor(ha_feed: _HaFeed) -> None:
+    client = _ha_client(public_interval=900)
+    for value in ("50.0", "51.0", "52.0"):
+        ha_feed.ha_state = _ha_state(value)
+        reading = client.fetch()
+    assert reading is not None and reading["temp"] == 52
+    hosts = [r.url.host for r in ha_feed.requests]
+    assert hosts.count("ha.test") == 3
+    assert hosts.count("api.open-meteo.com") == 1
+    # The sky from the one Open-Meteo call is reused on every fast poll.
+    assert (reading["icon"], reading["condition"]) == ("☀️", "Clear")
+
+
+def test_nws_fallback_is_throttled_while_the_sensor_is_down(ha_feed: _HaFeed) -> None:
+    ha_feed.ha_fail = True
+    client = _ha_client(public_interval=900)
+    for _ in range(3):
+        reading = client.fetch()
+        assert reading is not None and reading["source"] == "KXYZ"
+    observations = [r for r in ha_feed.requests if r.url.path.endswith("/observations/latest")]
+    assert len(observations) == 1
+
+
+def test_sensor_recovery_takes_over_from_the_station(ha_feed: _HaFeed) -> None:
+    logs: list[str] = []
+    ha_feed.ha_fail = True
+    client = _ha_client(public_interval=900, log=logs.append)
+    client.fetch()
+    client.fetch()
+    ha_feed.ha_fail = False
+    reading = client.fetch()
+    assert reading is not None and reading["source"] == "sensor.yard_temperature"
+    # One line when it fails, one when it comes back; not one per poll.
+    assert sum("falling back" in line for line in logs) == 1
+    assert sum("is back" in line for line in logs) == 1
+
+
+def test_public_interval_elapsed_calls_open_meteo_again(ha_feed: _HaFeed, monkeypatch) -> None:
+    client = _ha_client(public_interval=900)
+    client.fetch()
+    real_monotonic = ow.time.monotonic
+    monkeypatch.setattr(ow.time, "monotonic", lambda: real_monotonic() + 901)
+    client.fetch()
+    assert [r.url.host for r in ha_feed.requests].count("api.open-meteo.com") == 2
+
+
+def test_total_outage_keeps_the_last_combined_reading(feed: _Feed) -> None:
+    # A 46F station reading must not turn into the cached 54F model when every source fails.
+    feed.payload = _payload(temp=54.3)
+    feed.observation = _observation(8.0)  # 46.4F
+    client = _nws_client(public_interval=900)
+    first = client.fetch()
+    assert first is not None and first["temp"] == 46
+    feed.fail = feed.nws_fail = True
+    client._model_due = client._nws_due = 0.0  # force the next refresh, which fails
+    assert client.fetch() == first
+
+
+def test_cached_station_reading_keeps_its_original_timestamp(feed: _Feed, monkeypatch) -> None:
+    client = _nws_client(public_interval=900)
+    first = client.fetch()
+    assert first is not None
+    fetched_at = first["fetched_at"]
+    real_time = ow.time.time
+    monkeypatch.setattr(ow.time, "time", lambda: real_time() + 600)
+    again = client.fetch()  # within public_interval: served from the cache
+    assert again is not None and again["fetched_at"] == fetched_at
+
+
+def test_cached_station_reading_expires_after_the_stale_limit(feed: _Feed, monkeypatch) -> None:
+    # A public interval longer than the stale limit must not keep an old observation alive.
+    feed.fail = True  # no model either
+    client = _nws_client(public_interval=7200)
+    assert client.fetch() is not None
+    real_time = ow.time.time
+    monkeypatch.setattr(ow.time, "time", lambda: real_time() + ow.MAX_STALE_SECONDS + 1)
+    assert client.fetch() is None

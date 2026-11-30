@@ -149,6 +149,11 @@ PULSE_OVERLAY_OUTDOOR_TEMP="true"
 # icon and condition still come from Open-Meteo. Empty = off.
 PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY=""
 
+# PULSE_OVERLAY_OUTDOOR_TEMP_SENSOR_INTERVAL — seconds between reads of that sensor
+# (minimum 15). Only used when PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY is set; Open-Meteo and the
+# NWS fallback still wait PULSE_OVERLAY_OUTDOOR_TEMP_INTERVAL between their calls.
+PULSE_OVERLAY_OUTDOOR_TEMP_SENSOR_INTERVAL="60"
+
 # PULSE_OVERLAY_OUTDOOR_TEMP_INTERVAL — seconds between polls (minimum 300). Open-Meteo only
 # refreshes current conditions every 15 minutes, so faster polling gains nothing.
 PULSE_OVERLAY_OUTDOOR_TEMP_INTERVAL="900"

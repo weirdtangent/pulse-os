@@ -101,6 +101,7 @@ class OutdoorWeatherClient:
         ha_base_url: str | None = None,
         ha_token: str | None = None,
         ha_verify_ssl: bool = True,
+        public_interval: float = 0.0,
         timeout: float = 10.0,
         log: Callable[[str], None] | None = None,
     ) -> None:
@@ -122,7 +123,16 @@ class OutdoorWeatherClient:
         self.ha_verify_ssl = ha_verify_ssl
         self._client: httpx.Client | None = None
         self._ha_client: httpx.Client | None = None
+        self._ha_failing = False
         self._cache: dict[str, Any] | None = None
+        # Minimum seconds between Open-Meteo / NWS calls (0 = every fetch). Their
+        # latest answers are held in between, so fetch() can run as often as the
+        # local sensor deserves without polling free services any faster.
+        self.public_interval = max(0.0, float(public_interval))
+        self._model: dict[str, Any] | None = None
+        self._model_due = 0.0
+        self._nws: tuple[float, str, float] | None = None  # (temp, station, fetched_at)
+        self._nws_due = 0.0
 
     @property
     def uses_ha_sensor(self) -> bool:
@@ -153,26 +163,49 @@ class OutdoorWeatherClient:
         reused until it is MAX_STALE_SECONDS old, so a network blip doesn't blink the
         temperature off and on.
         """
-        try:
-            reading = self._request()
-        except (httpx.HTTPError, ValueError) as exc:
-            self._log(f"outdoor-weather: open-meteo fetch failed: {exc}")
-            reading = None
-        observed, source = None, ""
+        now = time.monotonic()
+        # The public services are asked at most once per public_interval, however often
+        # fetch() runs: a fast poll is for the local sensor, not for free APIs.
+        model_fresh = False
+        if now >= self._model_due:
+            self._model_due = now + self.public_interval
+            try:
+                model = self._request()
+            except (httpx.HTTPError, ValueError) as exc:
+                self._log(f"outdoor-weather: open-meteo fetch failed: {exc}")
+                model = None
+            if model is not None:
+                self._model, model_fresh = model, True
+        sky = self._model if self._model and _age(self._model.get("fetched_at")) < MAX_STALE_SECONDS else None
+        # Every temperature carries the time it was actually measured or fetched, so a
+        # cached value can never look newer than it is and outlive MAX_STALE_SECONDS.
+        observed: tuple[float, str, float] | None = None
         if self.uses_ha_sensor:
-            observed, source = self._ha_temperature(), self.ha_entity
+            value = self._ha_temperature()
+            if value is not None:
+                observed = (value, self.ha_entity, time.time())
         # The station is only asked when the yard sensor has nothing to say.
         if observed is None and self.use_nws:
-            observed, source = self._observed_temperature(), self._station
+            if now >= self._nws_due:
+                self._nws_due = now + self.public_interval
+                value = self._observed_temperature()
+                self._nws = (value, self._station, time.time()) if value is not None else None
+            if self._nws and _age(self._nws[2]) < MAX_STALE_SECONDS:
+                observed = self._nws
         if observed is not None:
-            reading = reading or {"icon": "", "condition": ""}
+            value, source, observed_at = observed
+            reading = {"icon": "", "condition": ""} | (dict(sky) if sky else {})
             reading.update(
-                temp=round(observed),
+                temp=round(value),
                 unit="C" if self.unit == "celsius" else "F",
                 source=source,
-                fetched_at=time.time(),
+                fetched_at=observed_at,
             )
-        if reading is None:
+        elif model_fresh:
+            reading = dict(self._model)  # type: ignore[arg-type]
+        else:
+            # Nothing new this poll: keep the last combined reading (until it is too old)
+            # rather than swap in an older cached model temperature.
             return self._stale_fallback()
         self._cache = reading
         return reading
@@ -189,11 +222,20 @@ class OutdoorWeatherClient:
             response.raise_for_status()
             value = parse_ha_state(response.json(), unit=self.unit)
         except (httpx.HTTPError, ValueError) as exc:
-            self._log(f"outdoor-weather: home assistant sensor {self.ha_entity} failed: {exc}")
+            self._note_ha_failure(f"failed: {exc}")
             return None
         if value is None:
-            self._log(f"outdoor-weather: home assistant sensor {self.ha_entity} has no usable reading")
+            self._note_ha_failure("has no usable reading")
+        elif self._ha_failing:
+            self._ha_failing = False
+            self._log(f"outdoor-weather: home assistant sensor {self.ha_entity} is back")
         return value
+
+    def _note_ha_failure(self, why: str) -> None:
+        # Polled every minute, so log the transition, not every failed poll.
+        if not self._ha_failing:
+            self._ha_failing = True
+            self._log(f"outdoor-weather: home assistant sensor {self.ha_entity} {why} — falling back")
 
     def _observed_temperature(self) -> float | None:
         try:
@@ -273,6 +315,14 @@ def parse_observation(payload: Any, *, unit: str = "fahrenheit", now: float | No
     if celsius is None:
         return None
     return celsius if unit == "celsius" else celsius * 9 / 5 + 32
+
+
+def _age(fetched_at: Any) -> float:
+    """Seconds since a wall-clock fetched_at; infinite when missing or malformed."""
+    try:
+        return time.time() - float(fetched_at)
+    except (TypeError, ValueError):
+        return float("inf")
 
 
 def parse_ha_state(payload: Any, *, unit: str = "fahrenheit", now: float | None = None) -> float | None:
