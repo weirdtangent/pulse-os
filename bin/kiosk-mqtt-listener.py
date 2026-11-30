@@ -166,7 +166,11 @@ class OverlayConfig:
     outdoor_weather_base_url: str  # PULSE_WEATHER_BASE_URL, shared with the assistant
     outdoor_weather_nws: bool  # location is in the US, so NWS station observations exist
     outdoor_weather_entity: str  # optional HA temperature sensor that wins over NWS/Open-Meteo
-    outdoor_weather_sensor_interval: int  # seconds between polls when that sensor is in use
+    outdoor_weather_sensor_interval: int  # seconds between polls when a local source is in use
+    outdoor_weather_ecowitt: str  # optional Ecowitt gateway host, read over the LAN
+    outdoor_weather_mqtt_topic: str  # optional MQTT topic carrying an outdoor temperature
+    outdoor_weather_mqtt_unit: str  # C | F, unit of bare numbers / generic keys on that topic
+    outdoor_weather_mqtt_key: str  # optional JSON field (dotted path) holding the temperature
     speaker_alert: bool  # show a badge when the configured speaker is unreachable
     speaker_interval: int  # seconds between reachability checks
     # Reused from the Bluetooth autoconnect settings — the badge and bin/bt-autoconnect.sh
@@ -653,6 +657,10 @@ def load_config() -> EnvConfig:
         outdoor_weather_sensor_interval=max(
             15, parse_int(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_SENSOR_INTERVAL"), 60)
         ),
+        outdoor_weather_ecowitt=(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_ECOWITT") or "").strip(),
+        outdoor_weather_mqtt_topic=(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_MQTT") or "").strip(),
+        outdoor_weather_mqtt_unit=(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_MQTT_UNIT") or "C").strip(),
+        outdoor_weather_mqtt_key=(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_MQTT_KEY") or "").strip(),
         outdoor_weather_base_url=(
             os.environ.get("PULSE_WEATHER_BASE_URL") or "https://api.open-meteo.com/v1/forecast"
         ).strip(),
@@ -1010,6 +1018,11 @@ class KioskMqttListener:
                     ha_base_url=self.config.ha_base_url,
                     ha_token=self.config.ha_token,
                     ha_verify_ssl=self.config.ha_verify_ssl,
+                    # No HA? An Ecowitt gateway on the LAN, or any MQTT topic, works too.
+                    ecowitt_host=self.overlay_config.outdoor_weather_ecowitt,
+                    mqtt_topic=self.overlay_config.outdoor_weather_mqtt_topic,
+                    mqtt_unit=self.overlay_config.outdoor_weather_mqtt_unit,
+                    mqtt_key=self.overlay_config.outdoor_weather_mqtt_key,
                     # Open-Meteo / NWS keep their slow cadence even when the loop runs
                     # every minute for the sensor.
                     public_interval=self.overlay_config.outdoor_weather_interval,
@@ -1259,7 +1272,7 @@ class KioskMqttListener:
             return
         interval = (
             self.overlay_config.outdoor_weather_sensor_interval
-            if client.uses_ha_sensor
+            if client.uses_local_source
             else self.overlay_config.outdoor_weather_interval
         )
         try:
@@ -2821,6 +2834,8 @@ class KioskMqttListener:
         # Subscribe to assistant heartbeat and availability for watchdog monitoring
         client.subscribe(self.assistant_topics.heartbeat)
         client.subscribe(self.assistant_topics.available)
+        if self._outdoor_weather_client and self._outdoor_weather_client.mqtt_topic:
+            client.subscribe(self._outdoor_weather_client.mqtt_topic)
         self.publish_device_definition(client)
         self.publish_availability(client, "online")
         self._publish_overlay_font_state(client)
@@ -2894,6 +2909,13 @@ class KioskMqttListener:
             handler = self._overlay_topic_handlers.get(msg.topic)
             if handler:
                 handler(msg.payload)
+        elif (
+            self._outdoor_weather_client
+            and self._outdoor_weather_client.mqtt_topic
+            # topic_matches_sub, so a wildcard subscription (sensors/+/temp) works too.
+            and mqtt.topic_matches_sub(self._outdoor_weather_client.mqtt_topic, msg.topic)
+        ):
+            self._outdoor_weather_client.push_mqtt(msg.payload)
         else:
             self.log(f"Received message on unexpected topic {msg.topic}")
 
