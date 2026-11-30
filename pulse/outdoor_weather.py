@@ -44,6 +44,8 @@ MAX_OBSERVATION_AGE_SECONDS = 7200
 # A yard sensor pushes every minute or so. Half an hour of silence means it is down,
 # and the station is the better guess.
 MAX_SENSOR_AGE_SECONDS = 1800
+# Record low (Vostok, -89.2) and high (Death Valley, 56.7), with a little margin.
+PLAUSIBLE_CELSIUS = (-95.0, 65.0)
 # A reading older than this is dropped rather than shown. A wall display quietly sitting
 # on a morning temperature all afternoon is worse than showing no temperature at all.
 MAX_STALE_SECONDS = 3600
@@ -294,6 +296,10 @@ def parse_ha_state(payload: Any, *, unit: str = "fahrenheit", now: float | None 
     elif source_unit in {"°C", "C"}:
         celsius = value
     else:
+        return None
+    # Outside anything ever recorded on Earth is a sensor glitch, not weather. The bound
+    # also keeps a huge finite value from overflowing to inf in the °F conversion.
+    if not PLAUSIBLE_CELSIUS[0] <= celsius <= PLAUSIBLE_CELSIUS[1]:
         return None
     try:
         reported_at = datetime.fromisoformat(
