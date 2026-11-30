@@ -149,9 +149,29 @@ PULSE_OVERLAY_OUTDOOR_TEMP="true"
 # icon and condition still come from Open-Meteo. Empty = off.
 PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY=""
 
-# PULSE_OVERLAY_OUTDOOR_TEMP_SENSOR_INTERVAL — seconds between reads of that sensor
-# (minimum 15). Only used when PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY is set; Open-Meteo and the
-# NWS fallback still wait PULSE_OVERLAY_OUTDOOR_TEMP_INTERVAL between their calls.
+# No Home Assistant? Two other local sources work the same way (same fallback, same
+# 30-minute silence rule). If several are set, the first fresh one in this order wins:
+# ENTITY, then ECOWITT, then MQTT.
+#
+# PULSE_OVERLAY_OUTDOOR_TEMP_ECOWITT — Ecowitt gateway (GW1100/GW2000/GW3000 and rebrands)
+# host or IP, e.g. "ecowitt.lan". Read directly over the LAN from its /get_livedata_info
+# page; no HA, cloud account or gateway setup needed. Empty = off.
+PULSE_OVERLAY_OUTDOOR_TEMP_ECOWITT=""
+#
+# PULSE_OVERLAY_OUTDOOR_TEMP_MQTT — MQTT topic (wildcards allowed) on the kiosk's broker
+# that carries an outdoor temperature: rtl_433, WeeWX, ESPHome, a Tempest bridge, ...
+# The message may be a bare number or JSON; rtl_433's temperature_F / temperature_C are
+# understood as-is, otherwise temperature / temp / value are tried. Empty = off.
+PULSE_OVERLAY_OUTDOOR_TEMP_MQTT=""
+# PULSE_OVERLAY_OUTDOOR_TEMP_MQTT_UNIT — C or F, for bare numbers and the generic keys.
+PULSE_OVERLAY_OUTDOOR_TEMP_MQTT_UNIT="C"
+# PULSE_OVERLAY_OUTDOOR_TEMP_MQTT_KEY — optional JSON field to use (dotted path for
+# nested objects, e.g. "outdoor.temp"), in PULSE_OVERLAY_OUTDOOR_TEMP_MQTT_UNIT.
+PULSE_OVERLAY_OUTDOOR_TEMP_MQTT_KEY=""
+
+# PULSE_OVERLAY_OUTDOOR_TEMP_SENSOR_INTERVAL — seconds between reads of the local source
+# (minimum 15). Only used when ENTITY, ECOWITT or MQTT is set; Open-Meteo and the NWS
+# fallback still wait PULSE_OVERLAY_OUTDOOR_TEMP_INTERVAL between their calls.
 PULSE_OVERLAY_OUTDOOR_TEMP_SENSOR_INTERVAL="60"
 
 # PULSE_OVERLAY_OUTDOOR_TEMP_INTERVAL — seconds between polls (minimum 300). Open-Meteo only

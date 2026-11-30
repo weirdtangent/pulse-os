@@ -1,11 +1,14 @@
 """Current outdoor conditions for the clock card's title row ("Office · ☀️ 44°F · Clear").
 
-Two sources, because neither is good enough alone, plus an optional third:
+Two sources, because neither is good enough alone, plus optional local ones:
 
-- If PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY names a Home Assistant temperature sensor (a
-  weather station in the yard), its TEMPERATURE wins over everything below. A sensor on
-  the property beats a station miles away. When HA is unreachable, the sensor is
-  unavailable, or it has stopped reporting, the NWS/Open-Meteo path takes over.
+- A sensor on the property beats a station miles away, so a LOCAL temperature wins over
+  everything below. Three ways to get one, tried in this order, first fresh one wins:
+  a Home Assistant sensor (PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY); an Ecowitt gateway read
+  directly over the LAN (PULSE_OVERLAY_OUTDOOR_TEMP_ECOWITT, its /get_livedata_info
+  JSON, no HA or cloud needed); or an MQTT topic (PULSE_OVERLAY_OUTDOOR_TEMP_MQTT, for
+  rtl_433, WeeWX, ESPHome and the like). When every local source is down or silent, the
+  NWS/Open-Meteo path takes over.
 - The TEMPERATURE comes from the nearest NWS observation station when there is one (US
   only, api.weather.gov, the same keyless API as pulse/weather_alerts.py). That is a real
   thermometer reading. Open-Meteo's number is model output for a grid cell, and on a clear
@@ -23,8 +26,10 @@ mirroring pulse/weather_alerts.py. Both upstreams refresh at most every 15 minut
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -101,6 +106,10 @@ class OutdoorWeatherClient:
         ha_base_url: str | None = None,
         ha_token: str | None = None,
         ha_verify_ssl: bool = True,
+        ecowitt_host: str | None = None,
+        mqtt_topic: str | None = None,
+        mqtt_unit: str = "C",
+        mqtt_key: str | None = None,
         public_interval: float = 0.0,
         timeout: float = 10.0,
         log: Callable[[str], None] | None = None,
@@ -123,7 +132,17 @@ class OutdoorWeatherClient:
         self.ha_verify_ssl = ha_verify_ssl
         self._client: httpx.Client | None = None
         self._ha_client: httpx.Client | None = None
-        self._ha_failing = False
+        # Ecowitt gateway: a host or IP ("ecowitt.lan") or a full "http://..." base URL.
+        host = (ecowitt_host or "").strip().rstrip("/")
+        self.ecowitt_url = (host if "://" in host else f"http://{host}") if host else ""
+        self._ecowitt_client: httpx.Client | None = None
+        # MQTT values are pushed in from the listener's MQTT thread via push_mqtt().
+        self.mqtt_topic = (mqtt_topic or "").strip()
+        self.mqtt_unit = "F" if (mqtt_unit or "").strip().upper().lstrip("°") == "F" else "C"
+        self.mqtt_key = (mqtt_key or "").strip()
+        self._mqtt_lock = threading.Lock()
+        self._mqtt_reading: tuple[float, float] | None = None  # (celsius, received_at)
+        self._failing: set[str] = set()
         self._cache: dict[str, Any] | None = None
         # Minimum seconds between Open-Meteo / NWS calls (0 = every fetch). Their
         # latest answers are held in between, so fetch() can run as often as the
@@ -138,12 +157,29 @@ class OutdoorWeatherClient:
     def uses_ha_sensor(self) -> bool:
         return bool(self.ha_entity and self.ha_base_url and self.ha_token)
 
+    @property
+    def uses_local_source(self) -> bool:
+        """True when any on-property source is configured, so polling fast is worth it."""
+        return bool(self.uses_ha_sensor or self.ecowitt_url or self.mqtt_topic)
+
     def close(self) -> None:
-        for client in (self._client, self._ha_client):
+        for client in (self._client, self._ha_client, self._ecowitt_client):
             if client is not None:
                 client.close()
         self._client = None
         self._ha_client = None
+        self._ecowitt_client = None
+
+    def push_mqtt(self, payload: bytes | str) -> None:
+        """Record a temperature message from PULSE_OVERLAY_OUTDOOR_TEMP_MQTT.
+
+        Called from the MQTT network thread; fetch() picks it up on the next poll."""
+        celsius = parse_mqtt_temperature(payload, unit=self.mqtt_unit, key=self.mqtt_key)
+        if celsius is None:
+            self._note_failure(f"mqtt topic {self.mqtt_topic}", "sent an unusable message")
+            return
+        with self._mqtt_lock:
+            self._mqtt_reading = (celsius, time.time())
 
     def _get_client(self) -> httpx.Client:
         # Only the polling thread calls fetch(), so one reused client is safe.
@@ -179,11 +215,7 @@ class OutdoorWeatherClient:
         sky = self._model if self._model and _age(self._model.get("fetched_at")) < MAX_STALE_SECONDS else None
         # Every temperature carries the time it was actually measured or fetched, so a
         # cached value can never look newer than it is and outlive MAX_STALE_SECONDS.
-        observed: tuple[float, str, float] | None = None
-        if self.uses_ha_sensor:
-            value = self._ha_temperature()
-            if value is not None:
-                observed = (value, self.ha_entity, time.time())
+        observed = self._local_temperature()
         # The station is only asked when the yard sensor has nothing to say.
         if observed is None and self.use_nws:
             if now >= self._nws_due:
@@ -210,7 +242,29 @@ class OutdoorWeatherClient:
         self._cache = reading
         return reading
 
+    def _local_temperature(self) -> tuple[float, str, float] | None:
+        """(temperature in self.unit, source label, measured_at) from the first configured
+        on-property source with a fresh, plausible reading; None when none has one."""
+        if self.uses_ha_sensor:
+            value = self._ha_temperature()
+            if value is not None:
+                return value, self.ha_entity, time.time()
+        if self.ecowitt_url:
+            value = self._ecowitt_temperature()
+            if value is not None:
+                return value, "ecowitt", time.time()
+        if self.mqtt_topic:
+            label = f"mqtt topic {self.mqtt_topic}"
+            with self._mqtt_lock:
+                pushed = self._mqtt_reading
+            if pushed is not None and _age(pushed[1]) <= MAX_SENSOR_AGE_SECONDS:
+                self._note_ok(label)
+                return _from_celsius(pushed[0], self.unit), self.mqtt_topic, pushed[1]
+            self._note_failure(label, "has no message in the last 30 minutes")
+        return None
+
     def _ha_temperature(self) -> float | None:
+        label = f"home assistant sensor {self.ha_entity}"
         try:
             if self._ha_client is None:
                 self._ha_client = httpx.Client(
@@ -222,20 +276,43 @@ class OutdoorWeatherClient:
             response.raise_for_status()
             value = parse_ha_state(response.json(), unit=self.unit)
         except (httpx.HTTPError, ValueError) as exc:
-            self._note_ha_failure(f"failed: {exc}")
+            self._note_failure(label, f"failed: {exc}")
             return None
         if value is None:
-            self._note_ha_failure("has no usable reading")
-        elif self._ha_failing:
-            self._ha_failing = False
-            self._log(f"outdoor-weather: home assistant sensor {self.ha_entity} is back")
+            self._note_failure(label, "has no usable reading")
+        else:
+            self._note_ok(label)
         return value
 
-    def _note_ha_failure(self, why: str) -> None:
-        # Polled every minute, so log the transition, not every failed poll.
-        if not self._ha_failing:
-            self._ha_failing = True
-            self._log(f"outdoor-weather: home assistant sensor {self.ha_entity} {why} — falling back")
+    def _ecowitt_temperature(self) -> float | None:
+        label = f"ecowitt gateway {self.ecowitt_url}"
+        try:
+            if self._ecowitt_client is None:
+                self._ecowitt_client = httpx.Client(timeout=self.timeout)
+            # Only the live-data endpoint. Never get_device_info: it carries the
+            # gateway's access-point password.
+            response = self._ecowitt_client.get(f"{self.ecowitt_url}/get_livedata_info")
+            response.raise_for_status()
+            value = parse_ecowitt_livedata(response.json(), unit=self.unit)
+        except (httpx.HTTPError, ValueError) as exc:
+            self._note_failure(label, f"failed: {exc}")
+            return None
+        if value is None:
+            self._note_failure(label, "has no outdoor temperature")
+        else:
+            self._note_ok(label)
+        return value
+
+    def _note_failure(self, label: str, why: str) -> None:
+        # Local sources are polled every minute, so log the transition, not every poll.
+        if label not in self._failing:
+            self._failing.add(label)
+            self._log(f"outdoor-weather: {label} {why} — falling back")
+
+    def _note_ok(self, label: str) -> None:
+        if label in self._failing:
+            self._failing.discard(label)
+            self._log(f"outdoor-weather: {label} is back")
 
     def _observed_temperature(self) -> float | None:
         try:
@@ -341,15 +418,8 @@ def parse_ha_state(payload: Any, *, unit: str = "fahrenheit", now: float | None 
         return None
     attributes = payload.get("attributes")
     source_unit = str((attributes or {}).get("unit_of_measurement") or "") if isinstance(attributes, dict) else ""
-    if source_unit in {"°F", "F"}:
-        celsius = (value - 32) * 5 / 9
-    elif source_unit in {"°C", "C"}:
-        celsius = value
-    else:
-        return None
-    # Outside anything ever recorded on Earth is a sensor glitch, not weather. The bound
-    # also keeps a huge finite value from overflowing to inf in the °F conversion.
-    if not PLAUSIBLE_CELSIUS[0] <= celsius <= PLAUSIBLE_CELSIUS[1]:
+    celsius = _to_celsius(value, source_unit)
+    if celsius is None:
         return None
     try:
         reported_at = datetime.fromisoformat(
@@ -359,7 +429,101 @@ def parse_ha_state(payload: Any, *, unit: str = "fahrenheit", now: float | None 
         return None
     if (now if now is not None else time.time()) - reported_at > MAX_SENSOR_AGE_SECONDS:
         return None
+    return _from_celsius(celsius, unit)
+
+
+def _to_celsius(value: float, source_unit: str) -> float | None:
+    """`value` in °C from a °F/°C reading; None for another unit, a non-finite value, or
+    anything outside what has ever been recorded on Earth (a glitch, not weather). The
+    bound also keeps a huge finite value from overflowing to inf in the °F conversion."""
+    if not math.isfinite(value):
+        return None
+    unit = source_unit.strip().upper().lstrip("°")
+    if unit == "F":
+        celsius = (value - 32) * 5 / 9
+    elif unit in {"C", "℃"}:
+        celsius = value
+    else:
+        return None
+    return celsius if PLAUSIBLE_CELSIUS[0] <= celsius <= PLAUSIBLE_CELSIUS[1] else None
+
+
+def _from_celsius(celsius: float, unit: str) -> float:
     return celsius if unit == "celsius" else celsius * 9 / 5 + 32
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip().split()[0]) if value.strip() else None
+        except ValueError:
+            return None
+    return None
+
+
+# Ecowitt live-data id for the outdoor temperature (WS90, WH32, WS69 and friends).
+ECOWITT_OUTDOOR_TEMP_ID = "0x02"
+
+
+def parse_ecowitt_livedata(payload: Any, *, unit: str = "fahrenheit") -> float | None:
+    """The outdoor temperature from an Ecowitt gateway's /get_livedata_info JSON, in `unit`.
+
+    The reading lives in `common_list` as {"id": "0x02", "val": "52.7", "unit": "F"}; the
+    unit follows the gateway's own display setting, so it is read, not assumed."""
+    items = payload.get("common_list") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if isinstance(item, dict) and str(item.get("id", "")).lower() == ECOWITT_OUTDOOR_TEMP_ID:
+            value = _number(item.get("val"))
+            if value is None:
+                return None
+            celsius = _to_celsius(value, str(item.get("unit") or ""))
+            return None if celsius is None else _from_celsius(celsius, unit)
+    return None
+
+
+def parse_mqtt_temperature(payload: bytes | str, *, unit: str = "C", key: str = "") -> float | None:
+    """°C from an MQTT message, or None when it carries no usable temperature.
+
+    Accepts a bare number ("12.5", in `unit`) or a JSON object. With `key`, that field
+    (dotted path for nesting, in `unit`) is used. Without it, the common names are tried:
+    rtl_433's temperature_F / temperature_C first (their unit is in the name), then
+    temperature, temp and value in `unit`."""
+    text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else str(payload)
+    text = text.strip()
+    if not text:
+        return None
+    bare = _number(text) if text[0] not in "{[" else None
+    if bare is not None:
+        return _to_celsius(bare, unit)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if key:
+        node: Any = data
+        for part in key.split("."):
+            node = node.get(part) if isinstance(node, dict) else None
+        value = _number(node)
+        return None if value is None else _to_celsius(value, unit)
+    for name, name_unit in (
+        ("temperature_F", "F"),
+        ("temperature_C", "C"),
+        ("temperature", unit),
+        ("temp", unit),
+        ("value", unit),
+    ):
+        value = _number(data.get(name))
+        if value is not None:
+            return _to_celsius(value, name_unit)
+    return None
 
 
 def parse_current(payload: Any, *, unit: str = "fahrenheit") -> dict[str, Any] | None:

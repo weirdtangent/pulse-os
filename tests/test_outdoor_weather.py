@@ -392,3 +392,169 @@ def test_cached_station_reading_expires_after_the_stale_limit(feed: _Feed, monke
     real_time = ow.time.time
     monkeypatch.setattr(ow.time, "time", lambda: real_time() + ow.MAX_STALE_SECONDS + 1)
     assert client.fetch() is None
+
+
+# --- Ecowitt gateway and MQTT local sources -------------------------------------------
+
+
+def _livedata(val="52.7", unit="F") -> dict:
+    # Trimmed from a real GW3000 /get_livedata_info response.
+    return {
+        "common_list": [
+            {"id": "0x02", "val": val, "unit": unit},
+            {"id": "0x07", "val": "62%"},
+            {"id": "0x0B", "val": "6.49 mph"},
+        ],
+        "wh25": [{"intemp": "70.3", "unit": "F"}],
+    }
+
+
+class _EcowittFeed(_Feed):
+    """_Feed plus an Ecowitt gateway at gw.test."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.livedata: dict = _livedata()
+        self.gw_fail = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "gw.test":
+            self.requests.append(request)
+            if self.gw_fail:
+                return httpx.Response(503)
+            if request.url.path == "/get_livedata_info":
+                return httpx.Response(200, json=self.livedata)
+            return httpx.Response(404)
+        return super().__call__(request)
+
+
+@pytest.fixture
+def gw_feed(monkeypatch) -> _EcowittFeed:
+    handler = _EcowittFeed()
+    real_client = httpx.Client
+    monkeypatch.setattr(ow.httpx, "Client", lambda *a, **k: real_client(transport=httpx.MockTransport(handler), **k))
+    return handler
+
+
+def _gw_client(**kwargs) -> ow.OutdoorWeatherClient:
+    defaults = {"use_nws": True, "ecowitt_host": "gw.test", "log": lambda _: None}
+    return ow.OutdoorWeatherClient(40.71, -74.01, **{**defaults, **kwargs})
+
+
+def test_ecowitt_gateway_wins_over_station(gw_feed: _EcowittFeed) -> None:
+    gw_feed.payload = _payload(temp=54.3)
+    reading = _gw_client().fetch()
+    assert reading is not None
+    assert (reading["temp"], reading["source"]) == (53, "ecowitt")
+    assert (reading["icon"], reading["condition"]) == ("☀️", "Clear")
+    assert all(r.url.host != "api.weather.gov" for r in gw_feed.requests)
+
+
+def test_ecowitt_only_reads_the_livedata_endpoint(gw_feed: _EcowittFeed) -> None:
+    # get_device_info carries the gateway's AP password; it must never be requested.
+    _gw_client().fetch()
+    paths = {r.url.path for r in gw_feed.requests if r.url.host == "gw.test"}
+    assert paths == {"/get_livedata_info"}
+
+
+def test_ecowitt_accepts_a_full_url_and_celsius(gw_feed: _EcowittFeed) -> None:
+    gw_feed.livedata = _livedata("10.0", "C")
+    reading = _gw_client(ecowitt_host="http://gw.test/").fetch()
+    assert reading is not None and reading["temp"] == 50
+
+
+@pytest.mark.parametrize(
+    "livedata",
+    [
+        _livedata("--", "F"),
+        _livedata("52.7", "K"),
+        _livedata("999", "F"),
+        {"common_list": [{"id": "0x07", "val": "62%"}]},
+        {"debug": []},
+    ],
+)
+def test_unusable_ecowitt_data_falls_back(gw_feed: _EcowittFeed, livedata: dict) -> None:
+    gw_feed.livedata = livedata
+    reading = _gw_client().fetch()
+    assert reading is not None and reading["source"] == "KXYZ"
+
+
+def test_ecowitt_outage_falls_back_and_recovers(gw_feed: _EcowittFeed) -> None:
+    logs: list[str] = []
+    gw_feed.gw_fail = True
+    client = _gw_client(public_interval=900, log=logs.append)
+    assert client.fetch()["source"] == "KXYZ"  # type: ignore[index]
+    client.fetch()
+    gw_feed.gw_fail = False
+    assert client.fetch()["source"] == "ecowitt"  # type: ignore[index]
+    assert sum("falling back" in line for line in logs) == 1
+    assert sum("is back" in line for line in logs) == 1
+
+
+def test_ha_entity_is_tried_before_the_gateway(ha_feed: _HaFeed, monkeypatch) -> None:
+    ha_feed.ha_state = _ha_state("60.0")
+    reading = _ha_client(ecowitt_host="gw.test").fetch()
+    assert reading is not None and reading["source"] == "sensor.yard_temperature"
+
+
+@pytest.mark.parametrize(
+    ("payload", "unit", "key", "celsius"),
+    [
+        (b"12.5", "C", "", 12.5),
+        (b"50", "F", "", 10.0),
+        (b'{"model":"Acurite-Tower","temperature_C":4.2,"humidity":71}', "C", "", 4.2),
+        (b'{"temperature_F": 50.0}', "C", "", 10.0),
+        (b'{"temperature": "21.0"}', "C", "", 21.0),
+        (b'{"outdoor": {"temp": 68}}', "F", "outdoor.temp", 20.0),
+        (b'{"value": 3}', "C", "", 3.0),
+    ],
+)
+def test_parse_mqtt_temperature(payload: bytes, unit: str, key: str, celsius: float) -> None:
+    assert ow.parse_mqtt_temperature(payload, unit=unit, key=key) == pytest.approx(celsius)
+
+
+@pytest.mark.parametrize(
+    "payload", [b"", b"unavailable", b"nan", b"inf", b'{"humidity": 50}', b"[1, 2]", b'{"temperature_C": 400}']
+)
+def test_unusable_mqtt_messages_parse_to_none(payload: bytes) -> None:
+    assert ow.parse_mqtt_temperature(payload) is None
+
+
+def test_mqtt_reading_wins_over_station(feed: _Feed) -> None:
+    client = _nws_client(mqtt_topic="rtl_433/+/events")
+    assert client.uses_local_source
+    client.push_mqtt(b'{"temperature_C": 10.0}')
+    reading = client.fetch()
+    assert reading is not None and (reading["temp"], reading["source"]) == (50, "rtl_433/+/events")
+
+
+def test_mqtt_reading_keeps_its_receive_time(feed: _Feed, monkeypatch) -> None:
+    client = _nws_client(mqtt_topic="t")
+    client.push_mqtt(b"10")
+    real_time = ow.time.time
+    monkeypatch.setattr(ow.time, "time", lambda: real_time() + 600)
+    reading = client.fetch()
+    assert reading is not None and reading["source"] == "t"
+    assert real_time() - 5 < reading["fetched_at"] <= real_time()
+
+
+def test_silent_mqtt_topic_falls_back_to_the_station(feed: _Feed, monkeypatch) -> None:
+    client = _nws_client(mqtt_topic="t")
+    client.push_mqtt(b"10")
+    real_time = ow.time.time
+    monkeypatch.setattr(ow.time, "time", lambda: real_time() + ow.MAX_SENSOR_AGE_SECONDS + 1)
+    reading = client.fetch()
+    assert reading is not None and reading["source"] == "KXYZ"
+
+
+def test_unusable_mqtt_message_keeps_the_last_good_one(feed: _Feed) -> None:
+    client = _nws_client(mqtt_topic="t")
+    client.push_mqtt(b"10")
+    client.push_mqtt(b"garbage")
+    reading = client.fetch()
+    assert reading is not None and (reading["temp"], reading["source"]) == (50, "t")
+
+
+def test_no_local_source_means_slow_polling(feed: _Feed) -> None:
+    assert not _nws_client().uses_local_source
+    assert _nws_client(ecowitt_host="gw.test").uses_local_source
