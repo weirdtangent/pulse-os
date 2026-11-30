@@ -1,7 +1,11 @@
 """Current outdoor conditions for the clock card's title row ("Office · ☀️ 44°F · Clear").
 
-Two sources, because neither is good enough alone:
+Two sources, because neither is good enough alone, plus an optional third:
 
+- If PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY names a Home Assistant temperature sensor (a
+  weather station in the yard), its TEMPERATURE wins over everything below. A sensor on
+  the property beats a station miles away. When HA is unreachable, the sensor is
+  unavailable, or it has stopped reporting, the NWS/Open-Meteo path takes over.
 - The TEMPERATURE comes from the nearest NWS observation station when there is one (US
   only, api.weather.gov, the same keyless API as pulse/weather_alerts.py). That is a real
   thermometer reading. Open-Meteo's number is model output for a grid cell, and on a clear
@@ -36,6 +40,9 @@ DEFAULT_CONTACT = "https://github.com/weirdtangent/pulse-os"
 # Stations report hourly (more often in changing weather). Past two hours the station is
 # probably down, and the model is the better guess.
 MAX_OBSERVATION_AGE_SECONDS = 7200
+# A yard sensor pushes every minute or so. Half an hour of silence means it is down,
+# and the station is the better guess.
+MAX_SENSOR_AGE_SECONDS = 1800
 # A reading older than this is dropped rather than shown. A wall display quietly sitting
 # on a morning temperature all afternoon is worse than showing no temperature at all.
 MAX_STALE_SECONDS = 3600
@@ -87,6 +94,10 @@ class OutdoorWeatherClient:
         base_url: str = DEFAULT_URL,
         use_nws: bool = False,
         contact: str | None = None,
+        ha_entity: str | None = None,
+        ha_base_url: str | None = None,
+        ha_token: str | None = None,
+        ha_verify_ssl: bool = True,
         timeout: float = 10.0,
         log: Callable[[str], None] | None = None,
     ) -> None:
@@ -101,13 +112,25 @@ class OutdoorWeatherClient:
         # retried on the next poll rather than giving up on observations for good.
         self._station = ""
         self._log = log or LOGGER.info
+        # The HA sensor is only consulted with all three set; a half-configured one is off.
+        self.ha_entity = (ha_entity or "").strip()
+        self.ha_base_url = (ha_base_url or "").strip().rstrip("/")
+        self.ha_token = (ha_token or "").strip()
+        self.ha_verify_ssl = ha_verify_ssl
         self._client: httpx.Client | None = None
+        self._ha_client: httpx.Client | None = None
         self._cache: dict[str, Any] | None = None
 
+    @property
+    def uses_ha_sensor(self) -> bool:
+        return bool(self.ha_entity and self.ha_base_url and self.ha_token)
+
     def close(self) -> None:
-        if self._client is not None:
-            self._client.close()
-            self._client = None
+        for client in (self._client, self._ha_client):
+            if client is not None:
+                client.close()
+        self._client = None
+        self._ha_client = None
 
     def _get_client(self) -> httpx.Client:
         # Only the polling thread calls fetch(), so one reused client is safe.
@@ -122,28 +145,52 @@ class OutdoorWeatherClient:
     def fetch(self) -> dict[str, Any] | None:
         """Return the latest reading, never raising.
 
-        The station's measured temperature wins over the model's when there is a fresh
-        one. With both sources down, the previous reading is reused until it is
-        MAX_STALE_SECONDS old, so a network blip doesn't blink the temperature off and on.
+        A fresh Home Assistant sensor reading wins, then the station's measured
+        temperature, then the model's. With every source down, the previous reading is
+        reused until it is MAX_STALE_SECONDS old, so a network blip doesn't blink the
+        temperature off and on.
         """
         try:
             reading = self._request()
         except (httpx.HTTPError, ValueError) as exc:
             self._log(f"outdoor-weather: open-meteo fetch failed: {exc}")
             reading = None
-        observed = self._observed_temperature() if self.use_nws else None
+        observed, source = None, ""
+        if self.uses_ha_sensor:
+            observed, source = self._ha_temperature(), self.ha_entity
+        # The station is only asked when the yard sensor has nothing to say.
+        if observed is None and self.use_nws:
+            observed, source = self._observed_temperature(), self._station
         if observed is not None:
             reading = reading or {"icon": "", "condition": ""}
             reading.update(
                 temp=round(observed),
                 unit="C" if self.unit == "celsius" else "F",
-                source=self._station,
+                source=source,
                 fetched_at=time.time(),
             )
         if reading is None:
             return self._stale_fallback()
         self._cache = reading
         return reading
+
+    def _ha_temperature(self) -> float | None:
+        try:
+            if self._ha_client is None:
+                self._ha_client = httpx.Client(
+                    timeout=self.timeout,
+                    headers={"Authorization": f"Bearer {self.ha_token}", "Accept": "application/json"},
+                    verify=self.ha_verify_ssl,
+                )
+            response = self._ha_client.get(f"{self.ha_base_url}/api/states/{self.ha_entity}")
+            response.raise_for_status()
+            value = parse_ha_state(response.json(), unit=self.unit)
+        except (httpx.HTTPError, ValueError) as exc:
+            self._log(f"outdoor-weather: home assistant sensor {self.ha_entity} failed: {exc}")
+            return None
+        if value is None:
+            self._log(f"outdoor-weather: home assistant sensor {self.ha_entity} has no usable reading")
+        return value
 
     def _observed_temperature(self) -> float | None:
         try:
@@ -221,6 +268,39 @@ def parse_observation(payload: Any, *, unit: str = "fahrenheit", now: float | No
     unit_code = str(temperature.get("unitCode") or "")
     celsius = float(value) if unit_code.endswith("degC") else None
     if celsius is None:
+        return None
+    return celsius if unit == "celsius" else celsius * 9 / 5 + 32
+
+
+def parse_ha_state(payload: Any, *, unit: str = "fahrenheit", now: float | None = None) -> float | None:
+    """The temperature from a Home Assistant /api/states/<entity> response, in `unit`;
+    None when the sensor is unavailable, not numeric, in an unknown unit, or silent.
+
+    Staleness uses last_reported (bumped on every report, even an unchanged value) and
+    falls back to last_updated on HA versions that don't send it."""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        value = float(payload.get("state"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None  # "unavailable", "unknown", missing
+    if value != value:  # NaN
+        return None
+    attributes = payload.get("attributes")
+    source_unit = str((attributes or {}).get("unit_of_measurement") or "") if isinstance(attributes, dict) else ""
+    if source_unit in {"°F", "F"}:
+        celsius = (value - 32) * 5 / 9
+    elif source_unit in {"°C", "C"}:
+        celsius = value
+    else:
+        return None
+    try:
+        reported_at = datetime.fromisoformat(
+            str(payload.get("last_reported") or payload.get("last_updated"))
+        ).timestamp()
+    except ValueError:
+        return None
+    if (now if now is not None else time.time()) - reported_at > MAX_SENSOR_AGE_SECONDS:
         return None
     return celsius if unit == "celsius" else celsius * 9 / 5 + 32
 

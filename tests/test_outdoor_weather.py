@@ -1,4 +1,4 @@
-"""Tests for pulse.outdoor_weather (Open-Meteo parsing, icons, stale fallback)."""
+"""Tests for pulse.outdoor_weather (Open-Meteo parsing, icons, stale fallback, NWS, HA sensor)."""
 
 from __future__ import annotations
 
@@ -193,3 +193,117 @@ def test_station_alone_still_shows_a_temperature(feed: _Feed) -> None:
 def test_nws_is_not_called_outside_the_us(feed: _Feed) -> None:
     ow.OutdoorWeatherClient(40.71, -74.01, log=lambda _: None).fetch()
     assert all(r.url.host != "api.weather.gov" for r in feed.requests)
+
+
+def _ha_state(state="50.0", *, unit="°F", age_minutes=1, reported=True) -> dict:
+    stamp = (datetime.now(UTC) - timedelta(minutes=age_minutes)).isoformat()
+    payload: dict = {"state": state, "attributes": {"unit_of_measurement": unit}, "last_updated": stamp}
+    if reported:
+        payload["last_reported"] = stamp
+    return payload
+
+
+class _HaFeed(_Feed):
+    """_Feed plus a Home Assistant /api/states endpoint."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ha_state: dict = _ha_state()
+        self.ha_fail = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "ha.test":
+            self.requests.append(request)
+            if self.ha_fail:
+                return httpx.Response(503)
+            if request.url.path == "/api/states/sensor.yard_temperature":
+                return httpx.Response(200, json=self.ha_state)
+            return httpx.Response(404)
+        return super().__call__(request)
+
+
+@pytest.fixture
+def ha_feed(monkeypatch) -> _HaFeed:
+    handler = _HaFeed()
+    real_client = httpx.Client
+    monkeypatch.setattr(ow.httpx, "Client", lambda *a, **k: real_client(transport=httpx.MockTransport(handler), **k))
+    return handler
+
+
+def _ha_client(**kwargs) -> ow.OutdoorWeatherClient:
+    defaults = {
+        "use_nws": True,
+        "ha_entity": "sensor.yard_temperature",
+        "ha_base_url": "http://ha.test/",
+        "ha_token": "secret",
+        "log": lambda _: None,
+    }
+    return ow.OutdoorWeatherClient(40.71, -74.01, **{**defaults, **kwargs})
+
+
+def test_ha_sensor_wins_over_station_and_model(ha_feed: _HaFeed) -> None:
+    ha_feed.payload = _payload(temp=54.3)
+    ha_feed.ha_state = _ha_state("51.6")
+    reading = _ha_client().fetch()
+    assert reading is not None
+    assert (reading["temp"], reading["source"]) == (52, "sensor.yard_temperature")
+    # The sky still comes from Open-Meteo, and the station is never asked.
+    assert (reading["icon"], reading["condition"]) == ("☀️", "Clear")
+    assert all(r.url.host != "api.weather.gov" for r in ha_feed.requests)
+
+
+def test_ha_request_carries_the_token(ha_feed: _HaFeed) -> None:
+    _ha_client().fetch()
+    ha_request = next(r for r in ha_feed.requests if r.url.host == "ha.test")
+    assert ha_request.headers["Authorization"] == "Bearer secret"
+
+
+def test_ha_sensor_in_celsius_is_converted(ha_feed: _HaFeed) -> None:
+    ha_feed.ha_state = _ha_state("10.0", unit="°C")
+    reading = _ha_client().fetch()
+    assert reading is not None and reading["temp"] == 50
+
+
+def test_ha_sensor_honours_metric_units(ha_feed: _HaFeed) -> None:
+    ha_feed.ha_state = _ha_state("50.0", unit="°F")
+    reading = _ha_client(units="metric").fetch()
+    assert reading is not None and (reading["temp"], reading["unit"]) == (10, "C")
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        _ha_state("unavailable"),
+        _ha_state("unknown"),
+        _ha_state("50.0", unit="K"),
+        _ha_state("50.0", age_minutes=45),
+        _ha_state("nan"),
+        {"attributes": {}},
+    ],
+)
+def test_unusable_ha_sensor_falls_back_to_the_station(ha_feed: _HaFeed, state: dict) -> None:
+    ha_feed.ha_state = state
+    reading = _ha_client().fetch()
+    assert reading is not None
+    assert (reading["temp"], reading["source"]) == (46, "KXYZ")
+
+
+def test_ha_outage_falls_back_to_the_station(ha_feed: _HaFeed) -> None:
+    ha_feed.ha_fail = True
+    reading = _ha_client().fetch()
+    assert reading is not None and reading["source"] == "KXYZ"
+
+
+def test_ha_staleness_uses_last_updated_without_last_reported(ha_feed: _HaFeed) -> None:
+    ha_feed.ha_state = _ha_state("51.6", reported=False)
+    reading = _ha_client().fetch()
+    assert reading is not None and reading["source"] == "sensor.yard_temperature"
+
+
+@pytest.mark.parametrize("missing", ["ha_entity", "ha_base_url", "ha_token"])
+def test_half_configured_ha_sensor_is_off(ha_feed: _HaFeed, missing: str) -> None:
+    client = _ha_client(**{missing: ""})
+    assert not client.uses_ha_sensor
+    reading = client.fetch()
+    assert reading is not None and reading["source"] == "KXYZ"
+    assert all(r.url.host != "ha.test" for r in ha_feed.requests)
