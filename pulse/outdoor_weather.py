@@ -24,6 +24,7 @@ mirroring pulse/weather_alerts.py. Both upstreams refresh at most every 15 minut
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -284,7 +285,7 @@ def parse_ha_state(payload: Any, *, unit: str = "fahrenheit", now: float | None 
         value = float(payload.get("state"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None  # "unavailable", "unknown", missing
-    if value != value:  # NaN
+    if not math.isfinite(value):
         return None
     attributes = payload.get("attributes")
     source_unit = str((attributes or {}).get("unit_of_measurement") or "") if isinstance(attributes, dict) else ""

@@ -278,6 +278,7 @@ def test_ha_sensor_honours_metric_units(ha_feed: _HaFeed) -> None:
         _ha_state("50.0", unit="K"),
         _ha_state("50.0", age_minutes=45),
         _ha_state("nan"),
+        _ha_state("inf"),
         {"attributes": {}},
     ],
 )
