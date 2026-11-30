@@ -131,7 +131,7 @@ class OutdoorWeatherClient:
         self.public_interval = max(0.0, float(public_interval))
         self._model: dict[str, Any] | None = None
         self._model_due = 0.0
-        self._nws: tuple[float | None, str] = (None, "")
+        self._nws: tuple[float, str, float] | None = None  # (temp, station, fetched_at)
         self._nws_due = 0.0
 
     @property
@@ -166,6 +166,7 @@ class OutdoorWeatherClient:
         now = time.monotonic()
         # The public services are asked at most once per public_interval, however often
         # fetch() runs: a fast poll is for the local sensor, not for free APIs.
+        model_fresh = False
         if now >= self._model_due:
             self._model_due = now + self.public_interval
             try:
@@ -174,28 +175,37 @@ class OutdoorWeatherClient:
                 self._log(f"outdoor-weather: open-meteo fetch failed: {exc}")
                 model = None
             if model is not None:
-                self._model = model
-        reading = None
-        if self._model and time.time() - float(self._model.get("fetched_at") or 0) < MAX_STALE_SECONDS:
-            reading = dict(self._model)
-        observed, source = None, ""
+                self._model, model_fresh = model, True
+        sky = self._model if self._model and _age(self._model.get("fetched_at")) < MAX_STALE_SECONDS else None
+        # Every temperature carries the time it was actually measured or fetched, so a
+        # cached value can never look newer than it is and outlive MAX_STALE_SECONDS.
+        observed: tuple[float, str, float] | None = None
         if self.uses_ha_sensor:
-            observed, source = self._ha_temperature(), self.ha_entity
+            value = self._ha_temperature()
+            if value is not None:
+                observed = (value, self.ha_entity, time.time())
         # The station is only asked when the yard sensor has nothing to say.
         if observed is None and self.use_nws:
             if now >= self._nws_due:
                 self._nws_due = now + self.public_interval
-                self._nws = (self._observed_temperature(), self._station)
-            observed, source = self._nws
+                value = self._observed_temperature()
+                self._nws = (value, self._station, time.time()) if value is not None else None
+            if self._nws and _age(self._nws[2]) < MAX_STALE_SECONDS:
+                observed = self._nws
         if observed is not None:
-            reading = reading or {"icon": "", "condition": ""}
+            value, source, observed_at = observed
+            reading = {"icon": "", "condition": ""} | (dict(sky) if sky else {})
             reading.update(
-                temp=round(observed),
+                temp=round(value),
                 unit="C" if self.unit == "celsius" else "F",
                 source=source,
-                fetched_at=time.time(),
+                fetched_at=observed_at,
             )
-        if reading is None:
+        elif model_fresh:
+            reading = dict(self._model)  # type: ignore[arg-type]
+        else:
+            # Nothing new this poll: keep the last combined reading (until it is too old)
+            # rather than swap in an older cached model temperature.
             return self._stale_fallback()
         self._cache = reading
         return reading
@@ -305,6 +315,14 @@ def parse_observation(payload: Any, *, unit: str = "fahrenheit", now: float | No
     if celsius is None:
         return None
     return celsius if unit == "celsius" else celsius * 9 / 5 + 32
+
+
+def _age(fetched_at: Any) -> float:
+    """Seconds since a wall-clock fetched_at; infinite when missing or malformed."""
+    try:
+        return time.time() - float(fetched_at)
+    except (TypeError, ValueError):
+        return float("inf")
 
 
 def parse_ha_state(payload: Any, *, unit: str = "fahrenheit", now: float | None = None) -> float | None:

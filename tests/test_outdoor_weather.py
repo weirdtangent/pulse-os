@@ -359,3 +359,36 @@ def test_public_interval_elapsed_calls_open_meteo_again(ha_feed: _HaFeed, monkey
     monkeypatch.setattr(ow.time, "monotonic", lambda: real_monotonic() + 901)
     client.fetch()
     assert [r.url.host for r in ha_feed.requests].count("api.open-meteo.com") == 2
+
+
+def test_total_outage_keeps_the_last_combined_reading(feed: _Feed) -> None:
+    # A 46F station reading must not turn into the cached 54F model when every source fails.
+    feed.payload = _payload(temp=54.3)
+    feed.observation = _observation(8.0)  # 46.4F
+    client = _nws_client(public_interval=900)
+    first = client.fetch()
+    assert first is not None and first["temp"] == 46
+    feed.fail = feed.nws_fail = True
+    client._model_due = client._nws_due = 0.0  # force the next refresh, which fails
+    assert client.fetch() == first
+
+
+def test_cached_station_reading_keeps_its_original_timestamp(feed: _Feed, monkeypatch) -> None:
+    client = _nws_client(public_interval=900)
+    first = client.fetch()
+    assert first is not None
+    fetched_at = first["fetched_at"]
+    real_time = ow.time.time
+    monkeypatch.setattr(ow.time, "time", lambda: real_time() + 600)
+    again = client.fetch()  # within public_interval: served from the cache
+    assert again is not None and again["fetched_at"] == fetched_at
+
+
+def test_cached_station_reading_expires_after_the_stale_limit(feed: _Feed, monkeypatch) -> None:
+    # A public interval longer than the stale limit must not keep an old observation alive.
+    feed.fail = True  # no model either
+    client = _nws_client(public_interval=7200)
+    assert client.fetch() is not None
+    real_time = ow.time.time
+    monkeypatch.setattr(ow.time, "time", lambda: real_time() + ow.MAX_STALE_SECONDS + 1)
+    assert client.fetch() is None
