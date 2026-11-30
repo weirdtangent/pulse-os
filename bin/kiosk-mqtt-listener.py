@@ -166,6 +166,7 @@ class OverlayConfig:
     outdoor_weather_base_url: str  # PULSE_WEATHER_BASE_URL, shared with the assistant
     outdoor_weather_nws: bool  # location is in the US, so NWS station observations exist
     outdoor_weather_entity: str  # optional HA temperature sensor that wins over NWS/Open-Meteo
+    outdoor_weather_sensor_interval: int  # seconds between polls when that sensor is in use
     speaker_alert: bool  # show a badge when the configured speaker is unreachable
     speaker_interval: int  # seconds between reachability checks
     # Reused from the Bluetooth autoconnect settings — the badge and bin/bt-autoconnect.sh
@@ -647,6 +648,11 @@ def load_config() -> EnvConfig:
         outdoor_weather_units=(os.environ.get("PULSE_WEATHER_UNITS") or "auto").strip().lower(),
         outdoor_weather_nws=bool(resolved and (resolved.country_code or "").upper() == "US"),
         outdoor_weather_entity=(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_ENTITY") or "").strip(),
+        # A local HA read is cheap, so the sensor can be polled far faster than the public
+        # services; 15s floor keeps a typo from spinning the thread.
+        outdoor_weather_sensor_interval=max(
+            15, parse_int(os.environ.get("PULSE_OVERLAY_OUTDOOR_TEMP_SENSOR_INTERVAL"), 60)
+        ),
         outdoor_weather_base_url=(
             os.environ.get("PULSE_WEATHER_BASE_URL") or "https://api.open-meteo.com/v1/forecast"
         ).strip(),
@@ -1004,6 +1010,9 @@ class KioskMqttListener:
                     ha_base_url=self.config.ha_base_url,
                     ha_token=self.config.ha_token,
                     ha_verify_ssl=self.config.ha_verify_ssl,
+                    # Open-Meteo / NWS keep their slow cadence even when the loop runs
+                    # every minute for the sensor.
+                    public_interval=self.overlay_config.outdoor_weather_interval,
                     log=self.log,
                 )
                 if self.overlay_config.outdoor_weather_entity and not self._outdoor_weather_client.uses_ha_sensor:
@@ -1248,6 +1257,11 @@ class KioskMqttListener:
         state = self.overlay_state
         if not client or not state:
             return
+        interval = (
+            self.overlay_config.outdoor_weather_sensor_interval
+            if client.uses_ha_sensor
+            else self.overlay_config.outdoor_weather_interval
+        )
         try:
             while not self._outdoor_weather_stop_event.is_set():
                 try:
@@ -1258,7 +1272,7 @@ class KioskMqttListener:
                         self._emit_overlay_refresh(change.version, change.reason)
                 except Exception as exc:  # nosec B110 - never let a fetch error kill the loop
                     self.log(f"outdoor-weather: poll loop error: {exc}")
-                if self._outdoor_weather_stop_event.wait(self.overlay_config.outdoor_weather_interval):
+                if self._outdoor_weather_stop_event.wait(interval):
                     break
         finally:
             client.close()
