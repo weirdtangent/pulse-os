@@ -52,8 +52,6 @@ certifi==2026.10.19
     #   httpx
 cffi==2.1.1 ; platform_python_implementation == 'CPython' and sys_platform == 'win32'
     # via gevent
-click==8.5.0
-    # via x-wr-timezone
 gevent==26.9.0
     # via websocket
 greenlet==3.5.6
@@ -85,20 +83,19 @@ psutil==7.2.2
     # via pulse-os
 pycparser==3.0 ; implementation_name != 'PyPy' and platform_python_implementation == 'CPython' and sys_platform == 'win32'
     # via cffi
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
     # via
     #   icalendar
     #   recurring-ical-events
-recurring-ical-events==3.8.2
+recurring-ical-events==3.10.3
     # via pulse-os
-six==1.17.0
-    # via python-dateutil
 typing-extensions==4.16.0 ; python_full_version < '3.15'
     # via anyio
 tzdata==2026.4
     # via
     #   astral
     #   icalendar
+    #   python-dateutil
     #   recurring-ical-events
     #   x-wr-timezone
 websocket==0.2.1
@@ -107,7 +104,7 @@ websockets==17.4
     # via pulse-os
 wyoming==1.11.0
     # via pulse-os
-x-wr-timezone==2.0.1
+x-wr-timezone==3.0.0
     # via recurring-ical-events
 zope-event==6.2
     # via gevent
