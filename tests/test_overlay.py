@@ -1421,6 +1421,13 @@ class OverlayRenderTests(unittest.TestCase):
         self.assertIn("data-complete-reminder", html)
         self.assertNotIn('data-delay-reminder data-event-id="cal-123"', html)
 
+    def test_active_reminder_shows_no_header_pill(self) -> None:
+        # The ringing reminder card is full-screen; a "Reminder active" pill duplicated it.
+        snapshot = self._snapshot(active_reminder={"state": "ringing", "event": {"id": "r-1", "label": "Water plants"}})
+        html = render_overlay_html(snapshot, self.theme)
+        self.assertNotIn("Reminder active", html)
+        self.assertIn("Water plants", html)
+
     def test_calendar_badge_renders_when_events_exist(self) -> None:
         events = (
             {
