@@ -458,6 +458,19 @@ def test_debug_throttled_logs_first_call(caplog):
     assert "hello world" in caplog.text
 
 
+def test_debug_throttled_logs_first_call_soon_after_boot(caplog, monkeypatch):
+    """monotonic() counts from boot; a fresh CI runner can be under the interval."""
+    import logging
+
+    from pulse.assistant import wake_detector
+
+    monkeypatch.setattr(wake_detector.time, "monotonic", lambda: 5.0)
+    d = _make_detector()
+    with caplog.at_level(logging.DEBUG, logger="pulse-assistant.wake"):
+        d._debug_throttled("boot", "early %s", "msg", interval=30.0)
+    assert "early msg" in caplog.text
+
+
 def test_debug_throttled_suppresses_within_interval(caplog):
     import logging
 
