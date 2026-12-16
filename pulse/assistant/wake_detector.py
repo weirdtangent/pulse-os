@@ -113,8 +113,10 @@ class WakeDetector:
     def _debug_throttled(self, key: str, message: str, *args, interval: float = 30.0) -> None:
         """Emit a debug log with throttling to reduce noise."""
         now = time.monotonic()
-        last = self._log_throttle.get(key, 0.0)
-        if now - last >= interval:
+        # No entry means never logged. Don't default to 0.0: monotonic() counts from boot,
+        # so within `interval` seconds of boot that would swallow the first message.
+        last = self._log_throttle.get(key)
+        if last is None or now - last >= interval:
             LOGGER.debug("[wake] " + message, *args)
             self._log_throttle[key] = now
 
