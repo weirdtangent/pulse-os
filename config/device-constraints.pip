@@ -64,7 +64,7 @@ httpcore==1.0.9
     # via httpx
 httpx==0.29.0
     # via pulse-os
-icalendar==7.3.2
+icalendar==7.3.3
     # via
     #   pulse-os
     #   recurring-ical-events
@@ -102,7 +102,7 @@ websocket==0.2.1
     # via pulse-os
 websockets==17.4
     # via pulse-os
-wyoming==1.11.0
+wyoming==1.12.0
     # via pulse-os
 x-wr-timezone==3.0.0
     # via recurring-ical-events
