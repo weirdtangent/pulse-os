@@ -2076,9 +2076,9 @@ def _build_notification_bar(snapshot: OverlaySnapshot, theme: OverlayTheme) -> s
         label = f"{count} timer{'s' if count != 1 else ''}"
         badges.append(_render_badge("timer", label))
     reminders = _filter_upcoming_reminders(snapshot.reminders)
-    if snapshot.active_reminder:
-        badges.append(_render_badge("reminder", "Reminder active"))
-    elif reminders:
+    # No pill while a reminder is ringing: the full-screen reminder card is already
+    # impossible to miss, so a "Reminder active" pill only spent header space.
+    if not snapshot.active_reminder and reminders:
         count = len(reminders)
         label = f"{count} reminder{'s' if count != 1 else ''}"
         badges.append(_render_badge("reminder", label))
